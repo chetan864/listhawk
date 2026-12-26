@@ -11,6 +11,7 @@ ListHawk only connects people. Buyers, sellers, owners and renters agree their o
 - Helps you write a listing people answer
 - Hides phone numbers and emails in listings and messages
 - Rents out things you rarely use, with reminders for the return date
+- Keeps a rental record: handover and return photos side by side, and amounts the two people suggest until they agree
 - Checks a deal for common scam signs
 - Installs on a phone or computer, with no app store
 

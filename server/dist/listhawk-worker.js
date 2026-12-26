@@ -230,9 +230,230 @@ function mask(text) {
   return [out + text.slice(last), found.length];
 }
 
+// server/rental.js
+var DAY = 864e5;
+var STEP_PHOTOS = 4;
+var NOTE = 600;
+var MAX_STEPS = 40;
+var KEEP_DAYS = 180;
+var STALE_DAYS = 30;
+var OPEN_DAYS = 400;
+var PROBLEMS = ["damaged", "parts", "late", "missing", "deposit", "other"];
+var OPEN = "('handover','out','return','problem')";
+var AGREED = "('out','return','problem','done','settled')";
+var SAY = {
+  handover: "I filled in the handover record. Please check it below.",
+  right: "I checked the handover record. It's right.",
+  wrong: "I didn't agree to the handover record. See why below.",
+  return: "I filled in the return record. Please check it below.",
+  fine: "I checked the return. All fine.",
+  problem: "There's a problem with the return. Please see it below.",
+  offer: "I suggested another amount. Please see it below.",
+  agree: "I agreed to the amount. It's settled.",
+  got: "I got the money. Thank you."
+};
+var receiver = (r) => !["done", "settled"].includes(r.status) ? "" : r.deposit > r.amount ? "renter" : r.deposit < r.amount ? "owner" : "";
+async function view(k, r, role) {
+  const steps = await k.all(k.db, "SELECT * FROM rental_steps WHERE rental_id = ? ORDER BY n", r.id);
+  const photos = await k.all(k.db, "SELECT id, step_id FROM rental_photos WHERE rental_id = ? ORDER BY pos", r.id);
+  return {
+    id: r.id,
+    rev: r.rev,
+    status: r.status,
+    role,
+    currency: r.currency,
+    deposit: r.deposit,
+    ends: r.ends,
+    amount: r.amount,
+    reason: r.reason,
+    lastMine: r.last_by === role,
+    paid: !!r.paid,
+    receiver: receiver(r),
+    otherGone: !(role === "owner" ? r.renter_id : r.owner_id),
+    created: r.created,
+    updated: r.updated,
+    steps: steps.map((s) => {
+      const off = s.hidden && s.by !== role;
+      return {
+        id: s.id,
+        mine: s.by === role,
+        by: s.by,
+        kind: s.kind,
+        amount: s.amount,
+        reason: s.reason,
+        created: s.created,
+        hidden: !!off,
+        note: off ? "" : s.note,
+        photos: off ? [] : photos.filter((p) => p.step_id === s.id).map((p) => p.id)
+      };
+    })
+  };
+}
+async function rentalsOf(k, t, uid) {
+  if (t.listing_kind !== "rent") return {};
+  const rows = await k.all(k.db, "SELECT * FROM rentals WHERE thread_id = ? ORDER BY created DESC, rowid DESC LIMIT 10", t.id), role = t.seller_id === uid ? "owner" : "renter";
+  const seen = [];
+  for (const r of rows) if ((role === "owner" ? r.owner_id : r.renter_id) === uid) seen.push(await view(k, r, role));
+  return { rental: seen[0] || null, earlier: seen.slice(1).filter((r) => r.status !== "cancelled") };
+}
+var goodDay = (d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d + "T00:00:00Z")) && (/* @__PURE__ */ new Date(d + "T00:00:00Z")).toISOString().slice(0, 10) === d;
+async function actOnRental(k, t, u, body) {
+  const { db, now, fail: fail2 } = k, what = typeof body.do === "string" ? body.do : "";
+  if (t.listing_kind !== "rent") fail2(400, "This is only for things people rent out.");
+  const role = t.seller_id === u.id ? "owner" : "renter";
+  const last = await k.one(db, "SELECT * FROM rentals WHERE thread_id = ? ORDER BY created DESC, rowid DESC LIMIT 1", t.id);
+  const note = k.hideContacts(k.clip(body.note, NOTE));
+  const money = (v, name) => {
+    const n = k.amount(v);
+    if (n === null) fail2(400, `Type ${name}. It can be 0.`);
+    if (!Number.isFinite(n) || n < 0 || n > 1e9) fail2(400, "That amount doesn't look right.");
+    return Math.round(n * 100) / 100;
+  };
+  const pics = Array.isArray(body.photos) ? body.photos : [];
+  if (pics.length > STEP_PHOTOS) fail2(400, `Add up to ${STEP_PHOTOS} photos.`);
+  const takes = ["handover", "return", "problem", "offer"].includes(what);
+  if (pics.length && !takes) fail2(400, "Photos can't be added here.");
+  const photos = pics.map(k.jpeg);
+  if (photos.length) {
+    if (await k.countSince(db, "SELECT COUNT(*) AS n FROM rental_photos WHERE user_id = ? AND created > ?", u.id, now - DAY) + photos.length > k.photosADay) fail2(429, "That's a lot of photos today. Try again tomorrow.");
+    if (await k.mediaSize(db) > k.room) fail2(507, "ListHawk has no room for more photos right now. Send it without photos, and keep yours on your phone.");
+  }
+  const rev = k.newId(), sid = k.newId(), S = (sql, ...a) => db.prepare(sql).bind(...a);
+  let id, set, amount2 = null, reason = "", kind = what;
+  if (what === "handover") {
+    if (last && ["handover", "out", "return", "problem"].includes(last.status)) fail2(409, "This rental already has a record. Finish it first.");
+    if (!photos.length && note.length < 5) fail2(400, "Add a photo, or say what condition it's in.");
+    const deposit = money(body.deposit, "the deposit");
+    if (!goodDay(body.ends)) fail2(400, "Pick the day it comes back.");
+    const ends = Date.parse(body.ends + "T00:00:00Z");
+    if (ends < now - 2 * DAY || ends > now + 3700 * DAY) fail2(400, "Pick a day from today onwards.");
+    id = k.newId();
+    amount2 = deposit;
+    const L = await k.one(db, "SELECT currency FROM listings WHERE id = ?", t.listing_id);
+    const currency = L && L.currency || last && last.currency || "INR";
+    set = S(
+      `INSERT INTO rentals (id, thread_id, owner_id, renter_id, currency, deposit, ends, ends_at, status, last_by, amount, reason, paid, rev, created, updated)
+      SELECT ?,?,?,?,?,?,?,?,'handover',?,0,'',0,?,?,? WHERE NOT EXISTS (SELECT 1 FROM rentals WHERE thread_id = ? AND status IN ${OPEN})`,
+      id,
+      t.id,
+      t.seller_id,
+      t.buyer_id,
+      currency,
+      deposit,
+      body.ends,
+      ends,
+      role,
+      rev,
+      now,
+      now,
+      t.id
+    );
+  } else {
+    if (!last || (role === "owner" ? last.owner_id : last.renter_id) !== u.id) fail2(404, "Fill in the handover record first.");
+    const other = role === "owner" ? last.renter_id : last.owner_id, theirs = last.last_by !== role, s = last.status;
+    if (body.rev !== last.rev) fail2(409, "Something changed since you opened this. Look again, then tap.");
+    if (!other && what !== "got") fail2(409, "The other person deleted their account. You can still download the record.");
+    const wrongTime = () => fail2(409, "That can't be done at this point. Look at the record again.");
+    let status = s, paid = last.paid, sum = last.amount, why = last.reason;
+    if (what === "right") {
+      if (!theirs) fail2(409, "The other person has to check it.");
+      if (s === "handover") status = "out";
+      else if (s === "return") {
+        status = "done";
+        kind = "fine";
+        sum = 0;
+      } else wrongTime();
+    } else if (what === "wrong") {
+      if (s !== "handover") wrongTime();
+      if (theirs && note.length < 5) fail2(400, "Say what isn't right, so they can fix it.");
+      status = "cancelled";
+    } else if (what === "return") {
+      if (s !== "out") wrongTime();
+      if (!photos.length && note.length < 5) fail2(400, "Add a photo, or say what condition it's in.");
+      status = "return";
+    } else if (what === "problem") {
+      if (s !== "out" && s !== "return") wrongTime();
+      reason = PROBLEMS.includes(body.reason) ? body.reason : fail2(400, "Pick what went wrong.");
+      if (note.length < 5) fail2(400, "Say what happened, in a sentence or two.");
+      amount2 = sum = money(body.amount, "an amount");
+      why = reason;
+      status = "problem";
+    } else if (what === "offer") {
+      if (s !== "problem") wrongTime();
+      amount2 = sum = money(body.amount, "an amount");
+      if (sum === last.amount && !note && !photos.length) fail2(400, theirs ? "That's the same amount. Tap Agree instead." : "That's the amount you already suggested.");
+    } else if (what === "agree") {
+      if (s !== "problem") wrongTime();
+      if (!theirs) fail2(409, "The other person has to answer your amount.");
+      status = "settled";
+      amount2 = sum;
+    } else if (what === "got") {
+      if (last.paid || !["done", "settled"].includes(s)) wrongTime();
+      if (receiver(last) !== role) fail2(409, "The person who gets the money taps this.");
+      paid = 1;
+    } else fail2(400, "Pick what to do.");
+    if ((await k.one(db, "SELECT COUNT(*) AS n FROM rental_steps WHERE rental_id = ?", last.id)).n >= MAX_STEPS && !["agree", "right", "got"].includes(what))
+      fail2(409, "This record is full. Agree on an amount, or download the record and settle it another way.");
+    id = last.id;
+    set = S("UPDATE rentals SET status = ?, last_by = ?, amount = ?, reason = ?, paid = ?, rev = ?, updated = ? WHERE id = ? AND rev = ?", status, role, sum, why, paid, rev, now, id, last.rev);
+  }
+  const won = "EXISTS (SELECT 1 FROM rentals WHERE id = ? AND rev = ?)";
+  const done = await db.batch([
+    set,
+    S(`INSERT INTO rental_steps (id, rental_id, n, by, kind, note, amount, reason, created, hidden) SELECT ?,?,(SELECT COUNT(*) FROM rental_steps WHERE rental_id = ?),?,?,?,?,?,?,0 WHERE ${won}`, sid, id, id, role, kind, note, amount2, reason, now, id, rev),
+    ...photos.map((p, i) => S(`INSERT INTO rental_photos (id, rental_id, step_id, user_id, pos, size, data, created) SELECT ?,?,?,?,?,?,?,? WHERE ${won}`, k.newId(), id, sid, u.id, i, p.length, p, now, id, rev)),
+    S(`INSERT INTO messages (id, thread_id, sender_id, body, created) SELECT ?,?,?,?,? WHERE ${won}`, k.newId(), t.id, u.id, SAY[kind], now, id, rev),
+    S(`UPDATE threads SET updated = ? WHERE id = ? AND ${won}`, now, t.id, id, rev)
+  ]);
+  if (!done[0].meta.changes) fail2(409, "Something changed since you opened this. Look again, then tap.");
+}
+async function rentalPhoto(k, uid, id) {
+  const p = await k.one(k.db, `SELECT p.data, s.by, s.hidden, r.owner_id, r.renter_id FROM rental_photos p JOIN rental_steps s ON s.id = p.step_id JOIN rentals r ON r.id = p.rental_id WHERE p.id = ?`, id);
+  const role = p && (p.owner_id === uid ? "owner" : p.renter_id === uid ? "renter" : "");
+  if (!role || p.hidden && p.by !== role) k.fail(404, "This photo isn't available.");
+  return { data: p.data };
+}
+var stepFor = (k, id, uid) => k.one(k.db, `SELECT s.id FROM rental_steps s JOIN rentals r ON r.id = s.rental_id WHERE s.id = ? AND ((r.owner_id = ? AND s.by = 'renter') OR (r.renter_id = ? AND s.by = 'owner'))`, id, uid, uid);
+var stepAuthor = async (k, id) => (await k.one(k.db, "SELECT CASE s.by WHEN 'owner' THEN r.owner_id ELSE r.renter_id END AS uid FROM rental_steps s JOIN rentals r ON r.id = s.rental_id WHERE s.id = ?", id))?.uid;
+async function stepPreview(k, id) {
+  const s = await k.one(k.db, "SELECT note, kind, hidden FROM rental_steps WHERE id = ?", id);
+  return { preview: s ? `Rental record (${s.kind})
+${s.note}` : "(deleted)", status: s ? s.hidden ? "hidden" : "visible" : "deleted", photos: (await k.all(k.db, "SELECT data FROM rental_photos WHERE step_id = ? ORDER BY pos", id)).map((x) => "data:image/jpeg;base64," + x.data) };
+}
+async function sweep(k) {
+  await k.run(k.db, "DELETE FROM rental_steps WHERE rental_id NOT IN (SELECT id FROM rentals)");
+  await k.run(k.db, "DELETE FROM rental_photos WHERE rental_id NOT IN (SELECT id FROM rentals)");
+}
+async function forgetUser(k, uid) {
+  await k.run(k.db, `DELETE FROM rentals WHERE (owner_id = ? OR renter_id = ?) AND (status NOT IN ${AGREED} OR owner_id = '' OR renter_id = '')`, uid, uid);
+  await k.run(k.db, "UPDATE rentals SET owner_id = '' WHERE owner_id = ?", uid);
+  await k.run(k.db, "UPDATE rentals SET renter_id = '' WHERE renter_id = ?", uid);
+  await k.run(k.db, "UPDATE rental_photos SET user_id = '' WHERE user_id = ?", uid);
+  await sweep(k);
+}
+async function purgeRentals(k, now) {
+  await k.run(
+    k.db,
+    `DELETE FROM rentals WHERE (status IN ('done','settled') AND updated < ?) OR (status IN ('cancelled','handover') AND updated < ?) OR (updated < ? AND ends_at < ?)`,
+    now - KEEP_DAYS * DAY,
+    now - STALE_DAYS * DAY,
+    now - OPEN_DAYS * DAY,
+    now - OPEN_DAYS * DAY
+  );
+  await sweep(k);
+}
+var exportRentals = async (k, uid) => {
+  const rows = await k.all(k.db, "SELECT * FROM rentals WHERE owner_id = ? OR renter_id = ?", uid, uid), out = [];
+  for (const r of rows) {
+    const role = r.owner_id === uid ? "owner" : "renter", v = await view(k, r, role);
+    out.push({ role, status: r.status, currency: r.currency, deposit: r.deposit, comesBack: r.ends, amount: r.amount, started: r.created, steps: v.steps.map(({ mine, kind, note, amount: amount2, reason, created, photos }) => ({ mine, kind, note, amount: amount2, reason, created, photos: photos.length })) });
+  }
+  return out;
+};
+
 // server/worker.js
 var LIMITS = { title: 90, details: 1500, area: 60, city: 40, nickname: 24, message: 1e3, note: 300 };
-var DAY = 864e5;
+var DAY2 = 864e5;
 var LISTING_DAYS = 30;
 var THREAD_DAYS = 90;
 var RULES_DAYS = 90;
@@ -496,6 +717,13 @@ ${city}`);
     soon: SOON.includes(b.soon) ? b.soon : ""
   };
 }
+function cleanJpeg(v) {
+  const data = typeof v === "string" && v.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(v) ? v : fail(400, "That photo can't be read.");
+  if (data.length > PHOTO_BYTES * 4 / 3 + 4) fail(413, "That photo is too big.");
+  if (!data.startsWith("/9j/")) fail(400, "That photo can't be read.");
+  return data;
+}
+var rentalKit = (db, now = Date.now()) => ({ db, now, one, all, run, fail, newId, clip, amount, hideContacts, countSince, mediaSize, jpeg: cleanJpeg, photosADay: RATE.photo, room: MEDIA_ROOM });
 var asObject = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
 async function route(req, env, ctx, deps) {
   const url = new URL(req.url);
@@ -515,7 +743,7 @@ async function route(req, env, ctx, deps) {
     return me;
   };
   const needRules = (u) => {
-    if (now - u.rules_ok > RULES_DAYS * DAY) fail(403, "Please read and accept the ListHawk rules again.");
+    if (now - u.rules_ok > RULES_DAYS * DAY2) fail(403, "Please read and accept the ListHawk rules again.");
   };
   const needAdmin = () => {
     if (!session || !session.a) fail(403, "Only the ListHawk owner can do this.");
@@ -539,7 +767,7 @@ async function route(req, env, ctx, deps) {
     if (user && user.banned || await one(db, "SELECT 1 AS x FROM bans WHERE user_id = ?", uid)) {
       if (!user) fail(403, "This account can't use ListHawk any more. Contact the grievance officer if you think that's wrong.");
     }
-    const token = await makeSession({ u: uid, a: admin, exp: now + SESSION_DAYS * DAY }, sec.session);
+    const token = await makeSession({ u: uid, a: admin, exp: now + SESSION_DAYS * DAY2 }, sec.session);
     return { token, admin, needsProfile: !user, user: user ? { nickname: user.nickname, city: user.city } : null };
   }
   if (path === "/me" && method === "GET") {
@@ -548,7 +776,7 @@ async function route(req, env, ctx, deps) {
       user: me ? { nickname: me.nickname, city: me.city, since: me.created } : null,
       admin: !!session.a,
       needsProfile: !me,
-      rulesDue: !!me && now - me.rules_ok > RULES_DAYS * DAY,
+      rulesDue: !!me && now - me.rules_ok > RULES_DAYS * DAY2,
       plan: me ? planOf(me, now) : null
     };
   }
@@ -585,7 +813,7 @@ async function route(req, env, ctx, deps) {
       );
     }
     const u = await one(db, "SELECT * FROM users WHERE id = ?", session.u);
-    return { user: { nickname: u.nickname, city: u.city, since: u.created }, rulesDue: now - u.rules_ok > RULES_DAYS * DAY };
+    return { user: { nickname: u.nickname, city: u.city, since: u.created }, rulesDue: now - u.rules_ok > RULES_DAYS * DAY2 };
   }
   if (path === "/me" && method === "DELETE") {
     if (!session) fail(401, "Sign in with Google first.");
@@ -607,6 +835,7 @@ async function route(req, env, ctx, deps) {
       listings: await all(db, "SELECT * FROM listings WHERE user_id = ?", u.id),
       conversations: threads.map((t) => ({ listing: t.listing_title, role: t.buyer_id === u.id ? "buyer" : "seller", started: t.created })),
       messagesYouSent: msgs,
+      rentals: await exportRentals(rentalKit(db, now), u.id),
       blocked: (await all(db, "SELECT created FROM blocks WHERE blocker_id = ?", u.id)).length,
       reportsYouMade: await all(db, "SELECT target_type, reason, created, status FROM reports WHERE reporter_id = ?", u.id),
       plan: planOf(u, now),
@@ -689,18 +918,18 @@ async function route(req, env, ctx, deps) {
       L.soon,
       now,
       now,
-      now + LISTING_DAYS * DAY,
+      now + LISTING_DAYS * DAY2,
       now,
       u.id,
       now,
       id,
       roomOf(u),
       u.id,
-      now - DAY,
+      now - DAY2,
       RATE.listing
     );
     if (!made.meta.changes) {
-      if (await countSince(db, "SELECT COUNT(*) AS n FROM listings WHERE user_id = ? AND created > ?", u.id, now - DAY) >= RATE.listing) fail(429, "That's 10 new listings today. Try again tomorrow.");
+      if (await countSince(db, "SELECT COUNT(*) AS n FROM listings WHERE user_id = ? AND created > ?", u.id, now - DAY2) >= RATE.listing) fail(429, "That's 10 new listings today. Try again tomorrow.");
       noRoom(u);
     }
     return { id, listing: publicListing({
@@ -709,7 +938,7 @@ async function route(req, env, ctx, deps) {
       user_id: u.id,
       status: "active",
       created: now,
-      expires: now + LISTING_DAYS * DAY,
+      expires: now + LISTING_DAYS * DAY2,
       sort_at: now,
       nickname: u.nickname,
       user_created: u.created,
@@ -723,10 +952,8 @@ async function route(req, env, ctx, deps) {
     needRules(u);
     const r = await one(db, "SELECT * FROM listings WHERE id = ? AND user_id = ? AND status = 'active'", m[1], u.id);
     if (!r) fail(404, "Listing not found.");
-    if (await countSince(db, "SELECT COUNT(*) AS n FROM photos WHERE user_id = ? AND created > ?", u.id, now - DAY) >= RATE.photo) fail(429, "That's a lot of photos today. Try again tomorrow.");
-    const data = typeof body.jpeg === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(body.jpeg) && body.jpeg.length % 4 === 0 ? body.jpeg : fail(400, "That photo can't be read.");
-    if (data.length > PHOTO_BYTES * 4 / 3 + 4) fail(413, "That photo is too big.");
-    if (!data.startsWith("/9j/")) fail(400, "That photo can't be read.");
+    if (await countSince(db, "SELECT COUNT(*) AS n FROM photos WHERE user_id = ? AND created > ?", u.id, now - DAY2) >= RATE.photo) fail(429, "That's a lot of photos today. Try again tomorrow.");
+    const data = cleanJpeg(body.jpeg);
     if (await mediaSize(db) > MEDIA_ROOM) fail(507, "ListHawk has no room for more photos right now. Your listing is up without it.");
     const pid = newId();
     const up = await run(db, `INSERT INTO photos (id, listing_id, user_id, pos, size, data, created) SELECT ?,?,?,?,?,?,?
@@ -742,7 +969,7 @@ async function route(req, env, ctx, deps) {
     if (!r) fail(404, "Listing not found.");
     if (r.kind !== "rent") fail(400, "Videos are for things you rent out.");
     if (await one(db, "SELECT 1 AS x FROM videos WHERE listing_id = ?", r.id)) fail(409, "A listing has one video.");
-    if (await countSince(db, "SELECT COUNT(*) AS n FROM videos WHERE user_id = ? AND created > ?", u.id, now - DAY) >= RATE.video) fail(429, "That's a lot of videos today. Try again tomorrow.");
+    if (await countSince(db, "SELECT COUNT(*) AS n FROM videos WHERE user_id = ? AND created > ?", u.id, now - DAY2) >= RATE.video) fail(429, "That's a lot of videos today. Try again tomorrow.");
     const data = typeof body.data === "string" ? body.data : "";
     if (data.length > VIDEO_CHARS) fail(413, "That video is too big.");
     if (data.length < 64 || data.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) fail(400, "That video can't be read.");
@@ -797,7 +1024,7 @@ async function route(req, env, ctx, deps) {
       needRules(u);
       if (r.kind === "rent" && rentFee(env) && !isPro(u, now)) fail(402, "The first 30 days are free. Pick how long to keep it up for rent.");
       status = "active";
-      expires = Math.max(expires, now + LISTING_DAYS * DAY);
+      expires = Math.max(expires, now + LISTING_DAYS * DAY2);
     }
     if (status === "active" && expires < now) fail(409, "This listing ended. Renew it to show it again.");
     const L = body.title != null ? cleanListing({ ...r, payments: JSON.parse(r.payments), rates: JSON.parse(r.rates || "{}"), after: r.after_rent, ...body, kind: r.kind }) : null;
@@ -845,7 +1072,7 @@ async function route(req, env, ctx, deps) {
       fail(403, "You can't message this seller.");
     let t = await one(db, "SELECT * FROM threads WHERE listing_id = ? AND buyer_id = ?", L.id, u.id);
     if (!t) {
-      const n = await countSince(db, "SELECT COUNT(*) AS n FROM threads WHERE buyer_id = ? AND created > ?", u.id, now - DAY);
+      const n = await countSince(db, "SELECT COUNT(*) AS n FROM threads WHERE buyer_id = ? AND created > ?", u.id, now - DAY2);
       if (n >= RATE.thread) fail(429, "You've started a lot of conversations today. Try again tomorrow.");
       t = { id: newId() };
       await run(
@@ -872,7 +1099,8 @@ async function route(req, env, ctx, deps) {
       CASE WHEN t.buyer_id = ? THEN s.nickname ELSE b.nickname END AS other
       FROM threads t LEFT JOIN users b ON b.id = t.buyer_id LEFT JOIN users s ON s.id = t.seller_id
       WHERE (t.buyer_id = ? OR t.seller_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = CASE WHEN t.buyer_id = ? THEN t.seller_id ELSE t.buyer_id END)
+        AND (NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = CASE WHEN t.buyer_id = ? THEN t.seller_id ELSE t.buyer_id END)
+          OR EXISTS (SELECT 1 FROM rentals r WHERE r.thread_id = t.id AND r.status IN ('out','return','problem','settled','done') AND r.paid = 0))
       ORDER BY t.updated DESC LIMIT 100`, u.id, u.id, u.id, u.id, u.id);
     return { threads: rows.map((t) => ({
       id: t.id,
@@ -886,14 +1114,21 @@ async function route(req, env, ctx, deps) {
       updated: t.updated
     })) };
   }
-  m = path.match(/^\/threads\/([a-f0-9]{24})$/);
+  m = path.match(/^\/rental-photos\/([a-f0-9]{24})$/);
+  if (m && method === "GET") return rentalPhoto(rentalKit(db, now), needUser().id, m[1]);
+  m = path.match(/^\/threads\/([a-f0-9]{24})(\/rental)?$/);
   if (m) {
     const u = needUser();
     const t = await one(db, "SELECT * FROM threads WHERE id = ?", m[1]);
     if (!t || t.buyer_id !== u.id && t.seller_id !== u.id) fail(404, "Conversation not found.");
     const otherId = t.buyer_id === u.id ? t.seller_id : t.buyer_id;
-    if (method === "POST") {
+    if (m[2] && method !== "POST") fail(404, "Not found.");
+    if (m[2]) {
       needRules(u);
+      await actOnRental(rentalKit(db, now), t, u, body);
+    } else if (method === "POST") {
+      needRules(u);
+      if (otherId.startsWith("deleted:")) fail(409, "This person's account is deleted.");
       if (await one(db, "SELECT 1 AS x FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)", otherId, u.id, u.id, otherId))
         fail(403, "You can't send messages in this conversation.");
       if (body.phone != null) await sharePhone(db, t, u, body.phone, now);
@@ -913,6 +1148,7 @@ async function route(req, env, ctx, deps) {
         with: other ? other.nickname : "Deleted account",
         otherId
       },
+      ...await rentalsOf(rentalKit(db, now), t, u.id),
       messages: msgs.map((x) => ({
         id: x.id,
         mine: x.sender_id === u.id,
@@ -924,16 +1160,17 @@ async function route(req, env, ctx, deps) {
   }
   if (path === "/reports" && method === "POST") {
     const u = needUser();
-    const type = ["listing", "message", "user"].includes(body.type) ? body.type : fail(400, "Report what?");
+    const type = ["listing", "message", "user", "rental"].includes(body.type) ? body.type : fail(400, "Report what?");
     const reason = REASONS.includes(body.reason) ? body.reason : fail(400, "Pick a reason.");
     const id = String(body.id || "");
-    const n = await countSince(db, "SELECT COUNT(*) AS n FROM reports WHERE reporter_id = ? AND created > ?", u.id, now - DAY);
+    const n = await countSince(db, "SELECT COUNT(*) AS n FROM reports WHERE reporter_id = ? AND created > ?", u.id, now - DAY2);
     if (n >= RATE.report) fail(429, "That's a lot of reports today. The grievance officer's contact is on the Grievance page.");
     if (type === "listing" && !await one(db, "SELECT 1 AS x FROM listings WHERE id = ?", id)) fail(404, "Listing not found.");
     if (type === "message") {
       const msg = await one(db, `SELECT m.id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND (t.buyer_id = ? OR t.seller_id = ?)`, id, u.id, u.id);
       if (!msg) fail(404, "Message not found.");
     }
+    if (type === "rental" && !await stepFor(rentalKit(db, now), id, u.id)) fail(404, "Record not found.");
     if (type === "user" && !await one(db, "SELECT 1 AS x FROM users WHERE id = ?", id)) fail(404, "Account not found.");
     const ref = newId();
     const res = await run(
@@ -955,6 +1192,7 @@ async function route(req, env, ctx, deps) {
         const was = type === "listing" ? (await one(db, "SELECT status FROM listings WHERE id = ?", id)).status : "";
         if (type === "listing") await run(db, "UPDATE listings SET status = 'hidden', updated = ? WHERE id = ? AND status IN ('active','sold')", now, id);
         if (type === "message") await run(db, "UPDATE messages SET hidden = 1 WHERE id = ?", id);
+        if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 1 WHERE id = ?", id);
         hidden = type !== "user";
         if (hidden && (type !== "listing" || ["active", "sold"].includes(was))) await log(db, "system", "auto-hide", type, id, was || reason, now);
       }
@@ -1012,7 +1250,7 @@ async function route(req, env, ctx, deps) {
       if (kind === "boost" && l.sort_at > now - 36e5) fail(409, "This listing moved to the top less than an hour ago.");
       listingId = l.id;
     } else if (await one(db, "SELECT 1 AS x FROM subs WHERE user_id = ? AND status NOT IN ('canceled') AND ends > ?", u.id, now)) fail(409, "You already have ListHawk Pro.");
-    const t = await makeSession({ u: u.id, k: kind, l: listingId, exp: now + DAY }, purchaseKey(sec));
+    const t = await makeSession({ u: u.id, k: kind, l: listingId, exp: now + DAY2 }, purchaseKey(sec));
     return { priceId: env[PAID[kind].env], customData: { t } };
   }
   m = path.match(/^\/listings\/([a-f0-9]{24})\/boost$/);
@@ -1020,7 +1258,7 @@ async function route(req, env, ctx, deps) {
     const u = needUser();
     needRules(u);
     if (!isPro(u, now)) fail(403, "Free boosts come with ListHawk Pro.");
-    const fresh = now - u.boost_period > 30 * DAY;
+    const fresh = now - u.boost_period > 30 * DAY2;
     const used = fresh ? 0 : u.boosts_used;
     if (used >= PRO_BOOSTS) fail(409, `You've used your ${PRO_BOOSTS} Pro boosts for this month.`);
     const l = await one(db, "SELECT * FROM listings WHERE id = ? AND user_id = ?", m[1], u.id);
@@ -1079,13 +1317,14 @@ ${l.details}` : "(deleted)";
         preview = x ? x.nickname : "(deleted)";
         status = x ? x.banned ? "banned" : "active" : "deleted";
       }
+      if (r.target_type === "rental") ({ preview, status, photos } = await stepPreview(rentalKit(db, now), r.target_id));
       items.push({
         type: r.target_type,
         id: r.target_id,
         reason: r.reason,
         reports: r.n,
         first: r.first,
-        due: r.first + 7 * DAY,
+        due: r.first + 7 * DAY2,
         notes: r.notes || "",
         preview: preview.slice(0, 600),
         status,
@@ -1102,23 +1341,25 @@ ${l.details}` : "(deleted)";
       await run(db, "UPDATE alerts SET done = ? WHERE id = ?", now, String(body.id || ""));
       return { ok: true };
     }
-    const type = ["listing", "message", "user"].includes(body.type) ? body.type : fail(400, "Act on what?");
+    const type = ["listing", "message", "user", "rental"].includes(body.type) ? body.type : fail(400, "Act on what?");
     const id = String(body.id || "");
     const action = ["remove", "restore", "dismiss", "ban"].includes(body.action) ? body.action : fail(400, "Pick an action.");
     const note = clip(body.note, LIMITS.note);
     if (action === "remove") {
       if (type === "listing") await run(db, "UPDATE listings SET status = 'removed', updated = ? WHERE id = ?", now, id);
       if (type === "message") await run(db, "UPDATE messages SET hidden = 1 WHERE id = ?", id);
+      if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 1 WHERE id = ?", id);
     }
     if (action === "restore" || action === "dismiss") {
       const was = type === "listing" && await one(db, "SELECT detail FROM modlog WHERE action = 'auto-hide' AND target_id = ? ORDER BY at DESC LIMIT 1", id);
       if (type === "listing") await run(db, "UPDATE listings SET status = ?, updated = ? WHERE id = ? AND status = 'hidden'", was && was.detail === "sold" ? "sold" : "active", now, id);
       if (type === "message") await run(db, "UPDATE messages SET hidden = 0 WHERE id = ?", id);
+      if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 0 WHERE id = ?", id);
       if (type === "listing" && (await run(db, "DELETE FROM listings WHERE id = ? AND status = 'removed'", id)).meta.changes)
         for (const x of ["photos", "videos"]) await run(db, `DELETE FROM ${x} WHERE listing_id = ?`, id);
     }
     if (action === "ban") {
-      const uid = type === "user" ? id : type === "listing" ? (await one(db, "SELECT user_id FROM listings WHERE id = ?", id))?.user_id : (await one(db, "SELECT sender_id FROM messages WHERE id = ?", id))?.sender_id;
+      const uid = type === "user" ? id : type === "listing" ? (await one(db, "SELECT user_id FROM listings WHERE id = ?", id))?.user_id : type === "rental" ? await stepAuthor(rentalKit(db, now), id) : (await one(db, "SELECT sender_id FROM messages WHERE id = ?", id))?.sender_id;
       if (!uid) fail(404, "Account not found.");
       await run(db, "UPDATE users SET banned = 1 WHERE id = ?", uid);
       await run(db, "INSERT OR IGNORE INTO bans (user_id, at) VALUES (?,?)", uid, now);
@@ -1126,6 +1367,7 @@ ${l.details}` : "(deleted)";
       await run(db, "UPDATE listings SET status = 'removed', updated = ? WHERE user_id = ? AND status IN ('active','sold','hidden')", now, uid);
       if (type === "listing") await run(db, "UPDATE listings SET status = 'removed' WHERE id = ?", id);
       if (type === "message") await run(db, "UPDATE messages SET hidden = 1 WHERE id = ?", id);
+      if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 1 WHERE id = ?", id);
     }
     await run(
       db,
@@ -1140,26 +1382,26 @@ ${l.details}` : "(deleted)";
   }
   fail(404, "Not found.");
 }
-var mediaSize = async (db) => (await one(db, "SELECT (SELECT COALESCE(SUM(size), 0) FROM photos) + (SELECT COALESCE(SUM(size), 0) FROM videos) AS n")).n;
+var mediaSize = async (db) => (await one(db, "SELECT (SELECT COALESCE(SUM(size), 0) FROM photos) + (SELECT COALESCE(SUM(size), 0) FROM videos) + (SELECT COALESCE(SUM(size), 0) FROM rental_photos) AS n")).n;
 async function sharePhone(db, t, u, phone, now) {
   const n = String(phone).replace(/[ ().-]/g, "");
   if (!/^\+?\d{8,15}$/.test(n)) fail(400, "Type your phone number, with the country code if it isn't Indian.");
   const wrote = await one(db, "SELECT COUNT(DISTINCT sender_id) AS n FROM messages WHERE thread_id = ?", t.id);
   if (wrote.n < 2) fail(409, "You can share your number once you've both written.");
-  if (await countSince(db, "SELECT COUNT(*) AS n FROM messages WHERE sender_id = ? AND created > ? AND phone = 1", u.id, now - DAY) >= RATE.contact) fail(429, "You've shared your number a lot today. Try again tomorrow.");
+  if (await countSince(db, "SELECT COUNT(*) AS n FROM messages WHERE sender_id = ? AND created > ? AND phone = 1", u.id, now - DAY2) >= RATE.contact) fail(429, "You've shared your number a lot today. Try again tomorrow.");
   await run(db, "INSERT INTO messages (id, thread_id, sender_id, body, created, phone) VALUES (?,?,?,?,?,1)", newId(), t.id, u.id, `My phone number: ${n}`, now);
   await run(db, "UPDATE threads SET updated = ? WHERE id = ?", now, t.id);
 }
 async function addMessage(db, threadId, u, text, now) {
   const body = hideContacts(clip(text, LIMITS.message));
   if (!body) fail(400, "Write a message first.");
-  const n = await countSince(db, "SELECT COUNT(*) AS n FROM messages WHERE sender_id = ? AND created > ?", u.id, now - DAY);
+  const n = await countSince(db, "SELECT COUNT(*) AS n FROM messages WHERE sender_id = ? AND created > ?", u.id, now - DAY2);
   if (n >= RATE.message) fail(429, "That's a lot of messages today. Try again tomorrow.");
   await run(db, "INSERT INTO messages (id, thread_id, sender_id, body, created) VALUES (?,?,?,?,?)", newId(), threadId, u.id, body, now);
   await run(db, "UPDATE threads SET updated = ? WHERE id = ?", now, threadId);
 }
 function planOf(u, now) {
-  const fresh = now - u.boost_period > 30 * DAY;
+  const fresh = now - u.boost_period > 30 * DAY2;
   const pro = isPro(u, now);
   return {
     pro,
@@ -1243,7 +1485,7 @@ async function handlePaddle(db, env, sec, ev, now) {
   const ours = Object.keys(PAID).filter((k) => env[PAID[k].env] && prices.includes(env[PAID[k].env]));
   const id = String(d.id || "");
   if (type === "transaction.completed") {
-    const t = await readSession(asObject(d.custom_data).t, purchaseKey(sec), now - 30 * DAY);
+    const t = await readSession(asObject(d.custom_data).t, purchaseKey(sec), now - 30 * DAY2);
     if (!ours.length && !t) return "ignored";
     if (await one(db, "SELECT id FROM purchases WHERE id = ?", id)) return "duplicate";
     const sub = d.subscription_id ? String(d.subscription_id) : "";
@@ -1266,13 +1508,13 @@ async function handlePaddle(db, env, sec, ev, now) {
     if (u && !u.banned && P.listing && t) {
       const l = await one(db, "SELECT * FROM listings WHERE id = ? AND user_id = ?", t.l, uid);
       if (l && P.keep && l.kind === "rent" && KEEPABLE.includes(l.status)) {
-        applied = (await run(db, "UPDATE listings SET status = CASE status WHEN 'sold' THEN 'sold' ELSE 'active' END, expires = MAX(expires, ?) + ?, updated = ? WHERE id = ?", now, P.keep * DAY, now, l.id)).meta.changes;
+        applied = (await run(db, "UPDATE listings SET status = CASE status WHEN 'sold' THEN 'sold' ELSE 'active' END, expires = MAX(expires, ?) + ?, updated = ? WHERE id = ?", now, P.keep * DAY2, now, l.id)).meta.changes;
       } else if (l && !P.keep && l.status === "active" && l.expires > now) {
-        applied = (P.days ? await run(db, "UPDATE listings SET featured_until = MAX(featured_until, ?) + ?, expires = MAX(expires, MAX(featured_until, ?) + ?), sort_at = ? WHERE id = ?", now, P.days * DAY, now, P.days * DAY, now, l.id) : await run(db, "UPDATE listings SET sort_at = ? WHERE id = ?", now, l.id)).meta.changes;
+        applied = (P.days ? await run(db, "UPDATE listings SET featured_until = MAX(featured_until, ?) + ?, expires = MAX(expires, MAX(featured_until, ?) + ?), sort_at = ? WHERE id = ?", now, P.days * DAY2, now, P.days * DAY2, now, l.id) : await run(db, "UPDATE listings SET sort_at = ? WHERE id = ?", now, l.id)).meta.changes;
       }
     }
     if (u && !u.banned && P.pro && sub && !(known && known.status === "canceled")) {
-      const ends = (Date.parse(asObject(d.billing_period).ends_at) || now + (kind === "pro_year" ? 366 : 31) * DAY) + DAY;
+      const ends = (Date.parse(asObject(d.billing_period).ends_at) || now + (kind === "pro_year" ? 366 : 31) * DAY2) + DAY2;
       await run(db, `INSERT INTO subs (id, user_id, status, ends, at) VALUES (?,?,'active',?,?) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, ends = MAX(ends, excluded.ends)`, sub, uid, ends, known ? known.at : at);
       await run(db, "UPDATE users SET paddle_customer = ?, shop_id = ? WHERE id = ?", String(d.customer_id || u.paddle_customer || ""), u.shop_id || "s_" + newId().slice(0, 16), uid);
       await setPro(db, uid);
@@ -1301,8 +1543,8 @@ async function handlePaddle(db, env, sec, ev, now) {
     const status = String(d.status || ""), period = asObject(d.current_billing_period), end = Date.parse(period.ends_at) || 0;
     let ends = known.ends;
     if (status === "canceled" || status === "paused") ends = Math.min(ends, now);
-    else if (status === "past_due") ends = Math.min(Math.max(ends, now), (Date.parse(period.starts_at) || at) + 3 * DAY);
-    else if ((status === "active" || status === "trialing") && end && known.user_id) ends = end + DAY;
+    else if (status === "past_due") ends = Math.min(Math.max(ends, now), (Date.parse(period.starts_at) || at) + 3 * DAY2);
+    else if ((status === "active" || status === "trialing") && end && known.user_id) ends = end + DAY2;
     await run(db, "UPDATE subs SET status = ?, ends = ?, at = ? WHERE id = ? AND at <= ?", status || known.status, ends, at, id, at);
     if (known.user_id) await setPro(db, known.user_id);
     return "subscription_" + status;
@@ -1318,8 +1560,8 @@ async function handlePaddle(db, env, sec, ev, now) {
     }
     const first = await run(db, "UPDATE purchases SET applied = 2 WHERE id = ? AND applied = 1", p.id);
     if (!first.meta.changes) return "nothing_to_undo";
-    if (P.keep) await run(db, "UPDATE listings SET expires = MAX(expires - ?, ?), updated = ? WHERE id = ?", P.keep * DAY, now, now, p.listing_id);
-    if (P.days) await run(db, "UPDATE listings SET featured_until = MAX(featured_until - ?, 0) WHERE id = ?", P.days * DAY, p.listing_id);
+    if (P.keep) await run(db, "UPDATE listings SET expires = MAX(expires - ?, ?), updated = ? WHERE id = ?", P.keep * DAY2, now, now, p.listing_id);
+    if (P.days) await run(db, "UPDATE listings SET featured_until = MAX(featured_until - ?, 0) WHERE id = ?", P.days * DAY2, p.listing_id);
     if (P.pro) await alert(db, "pro_refunded", p.id, now);
     if (action === "chargeback") await alert(db, "chargeback", p.id, now);
     return "undone";
@@ -1334,7 +1576,10 @@ async function deleteAccount(db, u, now) {
   await run(db, "DELETE FROM videos WHERE user_id = ? AND listing_id NOT IN (SELECT id FROM listings)", u.id);
   await run(db, "DELETE FROM photos WHERE user_id = ? AND listing_id NOT IN (SELECT id FROM listings)", u.id);
   await run(db, "DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE buyer_id = ? OR seller_id = ?)", u.id, u.id);
-  await run(db, "DELETE FROM threads WHERE buyer_id = ? OR seller_id = ?", u.id, u.id);
+  await forgetUser(rentalKit(db, now), u.id);
+  await run(db, "DELETE FROM threads WHERE (buyer_id = ? OR seller_id = ?) AND id NOT IN (SELECT thread_id FROM rentals)", u.id, u.id);
+  await run(db, "UPDATE threads SET buyer_id = 'deleted:' || id WHERE buyer_id = ?", u.id);
+  await run(db, "UPDATE threads SET seller_id = 'deleted:' || id WHERE seller_id = ?", u.id);
   await run(db, "DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?", u.id, u.id);
   await run(db, "UPDATE reports SET reporter_id = 'deleted:' || id WHERE reporter_id = ?", u.id);
   await run(db, "UPDATE purchases SET user_id = 'deleted' WHERE user_id = ?", u.id);
@@ -1343,19 +1588,21 @@ async function deleteAccount(db, u, now) {
 }
 async function purge(db, now = Date.now(), env = {}, deps = {}) {
   await run(db, `UPDATE listings SET status = 'expired', updated = ? WHERE status IN ('active','sold') AND expires < ?
-    AND NOT (kind = 'rent' AND status = 'sold' AND updated > ?)`, now, now, now - 400 * DAY);
-  await run(db, "DELETE FROM listings WHERE status = 'expired' AND updated < ?", now - 7 * DAY);
-  await run(db, "DELETE FROM listings WHERE status = 'removed' AND updated < ?", now - TOMBSTONE_DAYS * DAY);
+    AND NOT (kind = 'rent' AND status = 'sold' AND updated > ?)`, now, now, now - 400 * DAY2);
+  await run(db, "DELETE FROM listings WHERE status = 'expired' AND updated < ?", now - 7 * DAY2);
+  await run(db, "DELETE FROM listings WHERE status = 'removed' AND updated < ?", now - TOMBSTONE_DAYS * DAY2);
   await run(db, "DELETE FROM photos WHERE listing_id NOT IN (SELECT id FROM listings)");
   await run(db, "DELETE FROM videos WHERE listing_id NOT IN (SELECT id FROM listings)");
-  await run(db, "DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE updated < ?)", now - THREAD_DAYS * DAY);
-  await run(db, "DELETE FROM threads WHERE updated < ?", now - THREAD_DAYS * DAY);
-  await run(db, "DELETE FROM reports WHERE status != 'open' AND resolved < ?", now - TOMBSTONE_DAYS * DAY);
-  await run(db, "DELETE FROM modlog WHERE at < ?", now - LOG_DAYS * DAY);
-  await run(db, "DELETE FROM tombstones WHERE deleted < ?", now - TOMBSTONE_DAYS * DAY);
-  await run(db, "DELETE FROM purchases WHERE created < ?", now - PURCHASE_DAYS * DAY);
+  await run(db, "DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE updated < ?)", now - THREAD_DAYS * DAY2);
+  await purgeRentals(rentalKit(db, now), now);
+  await run(db, "DELETE FROM threads WHERE updated < ? AND id NOT IN (SELECT thread_id FROM rentals)", now - THREAD_DAYS * DAY2);
+  await run(db, "DELETE FROM reports WHERE status != 'open' AND resolved < ?", now - TOMBSTONE_DAYS * DAY2);
+  await run(db, "DELETE FROM modlog WHERE at < ?", now - LOG_DAYS * DAY2);
+  await run(db, "DELETE FROM tombstones WHERE deleted < ?", now - TOMBSTONE_DAYS * DAY2);
+  await run(db, "DELETE FROM purchases WHERE created < ?", now - PURCHASE_DAYS * DAY2);
   const idle = await all(db, `SELECT * FROM users WHERE last_seen < ? AND banned = 0
-    AND NOT EXISTS (SELECT 1 FROM listings WHERE user_id = users.id AND status IN ('active','sold','hidden'))`, now - INACTIVE_DAYS * DAY);
+    AND NOT EXISTS (SELECT 1 FROM listings WHERE user_id = users.id AND status IN ('active','sold','hidden'))
+    AND NOT EXISTS (SELECT 1 FROM rentals WHERE (owner_id = users.id OR renter_id = users.id) AND status IN ('out','return','problem'))`, now - INACTIVE_DAYS * DAY2);
   for (const a of await all(db, "SELECT id, detail FROM alerts WHERE kind = 'cancel_pro' AND done = 0")) {
     try {
       await paddleApi(env, deps, "POST", `/subscriptions/${encodeURIComponent(a.detail)}/cancel`, { effective_from: "immediately" });
@@ -1365,7 +1612,7 @@ async function purge(db, now = Date.now(), env = {}, deps = {}) {
     await run(db, "UPDATE subs SET status = 'canceled', ends = MIN(ends, ?), at = MAX(at, ?) WHERE id = ?", now, now, a.detail);
     await run(db, "UPDATE alerts SET done = ? WHERE id = ?", now, a.id);
   }
-  await run(db, "DELETE FROM alerts WHERE done > 0 AND done < ?", now - LOG_DAYS * DAY);
+  await run(db, "DELETE FROM alerts WHERE done > 0 AND done < ?", now - LOG_DAYS * DAY2);
   let gone = 0;
   for (const u of idle) {
     try {
@@ -1437,7 +1684,7 @@ var worker_default = {
     if (ph) return photo(ph[1], env);
     if (!cors && origin) return respond({ error: "ListHawk only." }, 403, "");
     if (!env.GOOGLE_CLIENT_ID || !env.DB) return respond({ error: "The server isn't set up yet." }, 503, cors);
-    const most = req.method === "POST" && /\/video$/.test(new URL(req.url).pathname) ? VIDEO_CHARS + 1e3 : req.method === "POST" && /\/photos$/.test(new URL(req.url).pathname) ? PHOTO_BYTES * 4 / 3 + 1e3 : 16384;
+    const most = req.method === "POST" && /\/video$/.test(new URL(req.url).pathname) ? VIDEO_CHARS + 1e3 : req.method === "POST" && /\/photos$/.test(new URL(req.url).pathname) ? PHOTO_BYTES * 4 / 3 + 1e3 : req.method === "POST" && /\/rental$/.test(new URL(req.url).pathname) ? STEP_PHOTOS * (PHOTO_BYTES * 4 / 3 + 100) + 8e3 : 16384;
     if (Number(req.headers.get("Content-Length") || 0) > most) return respond({ error: "Too big." }, 413, cors);
     try {
       return respond(await route(req, env, ctx, deps), 200, cors);

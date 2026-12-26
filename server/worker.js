@@ -6,12 +6,14 @@
 //   * phone numbers, emails, UPI ids, card and ID numbers are hidden in every listing and message. A person can
 //     choose to give their own number to one other person, once both have written (see sharePhone());
 //   * ListHawk only connects people. Rent, deposit, dates and payment are agreed between them, outside ListHawk;
+//   * a rental's handover and return record is seen only by the two people in it, and kept 180 days after it's closed (rental.js);
 //   * listings end after 30 days, conversations go 90 days after the last message, and a daily job
 //     deletes what has run out (see purge());
 //   * "Delete my account" removes the person's listings, messages and blocks at once. A minimal record
 //     (scrambled id, nickname, dates) stays 180 days, because India's IT Rules ask for it, then goes.
 // No text is sent to any AI model. If that ever changes, it must pass the Hawk prompt-injection guard first.
 import {mask} from "../pii.js";
+import {actOnRental, rentalsOf, rentalPhoto, stepFor, stepAuthor, stepPreview, forgetUser, purgeRentals, exportRentals, STEP_PHOTOS} from "./rental.js";
 
 export const LIMITS = {title: 90, details: 1500, area: 60, city: 40, nickname: 24, message: 1000, note: 300};
 export const DAY = 86400000;
@@ -238,6 +240,14 @@ function cleanListing(b) {
   };
 }
 
+function cleanJpeg(v) {
+  const data = typeof v === "string" && v.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(v) ? v : fail(400, "That photo can't be read.");
+  if (data.length > PHOTO_BYTES * 4 / 3 + 4) fail(413, "That photo is too big.");
+  if (!data.startsWith("/9j/")) fail(400, "That photo can't be read.");         // JPEG and nothing else
+  return data;
+}
+const rentalKit = (db, now = Date.now()) => ({db, now, one, all, run, fail, newId, clip, amount, hideContacts, countSince, mediaSize, jpeg: cleanJpeg, photosADay: RATE.photo, room: MEDIA_ROOM});
+
 const asObject = v => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 
 // ---------- routes ----------
@@ -333,7 +343,7 @@ async function route(req, env, ctx, deps) {
       profile: {nickname: u.nickname, city: u.city, since: u.created, rulesAccepted: u.rules_ok},
       listings: await all(db, "SELECT * FROM listings WHERE user_id = ?", u.id),
       conversations: threads.map(t => ({listing: t.listing_title, role: t.buyer_id === u.id ? "buyer" : "seller", started: t.created})),
-      messagesYouSent: msgs,
+      messagesYouSent: msgs, rentals: await exportRentals(rentalKit(db, now), u.id),
       blocked: (await all(db, "SELECT created FROM blocks WHERE blocker_id = ?", u.id)).length,
       reportsYouMade: await all(db, "SELECT target_type, reason, created, status FROM reports WHERE reporter_id = ?", u.id),
       plan: planOf(u, now), payments: await all(db, "SELECT kind, listing_id, created, applied FROM purchases WHERE user_id = ?", u.id)};
@@ -399,9 +409,7 @@ async function route(req, env, ctx, deps) {
     const r = await one(db, "SELECT * FROM listings WHERE id = ? AND user_id = ? AND status = 'active'", m[1], u.id);
     if (!r) fail(404, "Listing not found.");
     if (await countSince(db, "SELECT COUNT(*) AS n FROM photos WHERE user_id = ? AND created > ?", u.id, now - DAY) >= RATE.photo) fail(429, "That's a lot of photos today. Try again tomorrow.");
-    const data = typeof body.jpeg === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(body.jpeg) && body.jpeg.length % 4 === 0 ? body.jpeg : fail(400, "That photo can't be read.");
-    if (data.length > PHOTO_BYTES * 4 / 3 + 4) fail(413, "That photo is too big.");
-    if (!data.startsWith("/9j/")) fail(400, "That photo can't be read.");       // JPEG and nothing else
+    const data = cleanJpeg(body.jpeg);
     if (await mediaSize(db) > MEDIA_ROOM) fail(507, "ListHawk has no room for more photos right now. Your listing is up without it.");
     const pid = newId();
     const up = await run(db, `INSERT INTO photos (id, listing_id, user_id, pos, size, data, created) SELECT ?,?,?,?,?,?,?
@@ -514,20 +522,28 @@ async function route(req, env, ctx, deps) {
       CASE WHEN t.buyer_id = ? THEN s.nickname ELSE b.nickname END AS other
       FROM threads t LEFT JOIN users b ON b.id = t.buyer_id LEFT JOIN users s ON s.id = t.seller_id
       WHERE (t.buyer_id = ? OR t.seller_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = CASE WHEN t.buyer_id = ? THEN t.seller_id ELSE t.buyer_id END)
+        AND (NOT EXISTS (SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = CASE WHEN t.buyer_id = ? THEN t.seller_id ELSE t.buyer_id END)
+          OR EXISTS (SELECT 1 FROM rentals r WHERE r.thread_id = t.id AND r.status IN ('out','return','problem','settled','done') AND r.paid = 0))
       ORDER BY t.updated DESC LIMIT 100`, u.id, u.id, u.id, u.id, u.id);
     return {threads: rows.map(t => ({id: t.id, listingId: t.listing_id, title: t.listing_title, kind: t.listing_kind, role: t.buyer_id === u.id ? "buying" : "selling",
       with: t.other || "Deleted account", last: t.last || "", lastFromMe: t.last_sender === u.id, updated: t.updated}))};
   }
 
-  m = path.match(/^\/threads\/([a-f0-9]{24})$/);
+  // The rental record: handover, return, and settling a problem. It keeps working after a block, so nobody can escape a claim by blocking.
+  m = path.match(/^\/rental-photos\/([a-f0-9]{24})$/);
+  if (m && method === "GET") return rentalPhoto(rentalKit(db, now), needUser().id, m[1]);
+
+  m = path.match(/^\/threads\/([a-f0-9]{24})(\/rental)?$/);
   if (m) {
     const u = needUser();
     const t = await one(db, "SELECT * FROM threads WHERE id = ?", m[1]);
     if (!t || (t.buyer_id !== u.id && t.seller_id !== u.id)) fail(404, "Conversation not found.");
     const otherId = t.buyer_id === u.id ? t.seller_id : t.buyer_id;
-    if (method === "POST") {
+    if (m[2] && method !== "POST") fail(404, "Not found.");
+    if (m[2]) { needRules(u); await actOnRental(rentalKit(db, now), t, u, body); }
+    else if (method === "POST") {
       needRules(u);
+      if (otherId.startsWith("deleted:")) fail(409, "This person's account is deleted.");
       if (await one(db, "SELECT 1 AS x FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)", otherId, u.id, u.id, otherId))
         fail(403, "You can't send messages in this conversation.");
       if (body.phone != null) await sharePhone(db, t, u, body.phone, now);
@@ -539,6 +555,7 @@ async function route(req, env, ctx, deps) {
     return {thread: {id: t.id, listingId: t.listing_id, title: t.listing_title, kind: t.listing_kind, role: t.buyer_id === u.id ? "buying" : "selling",
       canShare: new Set(msgs.map(x => x.sender_id)).size > 1,
       with: other ? other.nickname : "Deleted account", otherId},
+      ...await rentalsOf(rentalKit(db, now), t, u.id),
       messages: msgs.map(x => ({id: x.id, mine: x.sender_id === u.id, body: x.hidden ? "This message is hidden while a report is checked." : x.body,
         hidden: !!x.hidden, created: x.created}))};
   }
@@ -546,7 +563,7 @@ async function route(req, env, ctx, deps) {
   // Report and block.
   if (path === "/reports" && method === "POST") {
     const u = needUser();
-    const type = ["listing", "message", "user"].includes(body.type) ? body.type : fail(400, "Report what?");
+    const type = ["listing", "message", "user", "rental"].includes(body.type) ? body.type : fail(400, "Report what?");
     const reason = REASONS.includes(body.reason) ? body.reason : fail(400, "Pick a reason.");
     const id = String(body.id || "");
     const n = await countSince(db, "SELECT COUNT(*) AS n FROM reports WHERE reporter_id = ? AND created > ?", u.id, now - DAY);
@@ -556,6 +573,7 @@ async function route(req, env, ctx, deps) {
       const msg = await one(db, `SELECT m.id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND (t.buyer_id = ? OR t.seller_id = ?)`, id, u.id, u.id);
       if (!msg) fail(404, "Message not found.");
     }
+    if (type === "rental" && !(await stepFor(rentalKit(db, now), id, u.id))) fail(404, "Record not found.");
     if (type === "user" && !(await one(db, "SELECT 1 AS x FROM users WHERE id = ?", id))) fail(404, "Account not found.");
     const ref = newId();
     const res = await run(db, `INSERT OR IGNORE INTO reports (id, target_type, target_id, reporter_id, reason, note, created) VALUES (?,?,?,?,?,?,?)`,
@@ -568,6 +586,7 @@ async function route(req, env, ctx, deps) {
         const was = type === "listing" ? (await one(db, "SELECT status FROM listings WHERE id = ?", id)).status : "";
         if (type === "listing") await run(db, "UPDATE listings SET status = 'hidden', updated = ? WHERE id = ? AND status IN ('active','sold')", now, id);
         if (type === "message") await run(db, "UPDATE messages SET hidden = 1 WHERE id = ?", id);
+        if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 1 WHERE id = ?", id);
         hidden = type !== "user";
         if (hidden && (type !== "listing" || ["active", "sold"].includes(was))) await log(db, "system", "auto-hide", type, id, was || reason, now);
       }
@@ -671,6 +690,7 @@ async function route(req, env, ctx, deps) {
         video = (await one(db, "SELECT id FROM videos WHERE listing_id = ?", r.target_id))?.id || ""; }
       if (r.target_type === "message") { const x = await one(db, "SELECT body, hidden FROM messages WHERE id = ?", r.target_id); preview = x ? x.body : "(deleted)"; status = x ? (x.hidden ? "hidden" : "visible") : "deleted"; }
       if (r.target_type === "user") { const x = await one(db, "SELECT nickname, banned FROM users WHERE id = ?", r.target_id); preview = x ? x.nickname : "(deleted)"; status = x ? (x.banned ? "banned" : "active") : "deleted"; }
+      if (r.target_type === "rental") ({preview, status, photos} = await stepPreview(rentalKit(db, now), r.target_id));
       items.push({type: r.target_type, id: r.target_id, reason: r.reason, reports: r.n, first: r.first, due: r.first + 7 * DAY,
         notes: r.notes || "", preview: preview.slice(0, 600), status, photos, video: video ? "/videos/" + video : ""});
     }
@@ -681,25 +701,27 @@ async function route(req, env, ctx, deps) {
   if (path === "/admin/act" && method === "POST") {
     needAdmin();
     if (body.type === "alert") { await run(db, "UPDATE alerts SET done = ? WHERE id = ?", now, String(body.id || "")); return {ok: true}; }
-    const type = ["listing", "message", "user"].includes(body.type) ? body.type : fail(400, "Act on what?");
+    const type = ["listing", "message", "user", "rental"].includes(body.type) ? body.type : fail(400, "Act on what?");
     const id = String(body.id || "");
     const action = ["remove", "restore", "dismiss", "ban"].includes(body.action) ? body.action : fail(400, "Pick an action.");
     const note = clip(body.note, LIMITS.note);
     if (action === "remove") {
       if (type === "listing") await run(db, "UPDATE listings SET status = 'removed', updated = ? WHERE id = ?", now, id);
       if (type === "message") await run(db, "UPDATE messages SET hidden = 1 WHERE id = ?", id);
+      if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 1 WHERE id = ?", id);
     }
     if (action === "restore" || action === "dismiss") {
       const was = type === "listing" && await one(db, "SELECT detail FROM modlog WHERE action = 'auto-hide' AND target_id = ? ORDER BY at DESC LIMIT 1", id);
       if (type === "listing") await run(db, "UPDATE listings SET status = ?, updated = ? WHERE id = ? AND status = 'hidden'", was && was.detail === "sold" ? "sold" : "active", now, id);
       if (type === "message") await run(db, "UPDATE messages SET hidden = 0 WHERE id = ?", id);
+      if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 0 WHERE id = ?", id);
       // The seller had already deleted it and it was only kept for this check, so it goes now.
       if (type === "listing" && (await run(db, "DELETE FROM listings WHERE id = ? AND status = 'removed'", id)).meta.changes)
         for (const x of ["photos", "videos"]) await run(db, `DELETE FROM ${x} WHERE listing_id = ?`, id);
     }
     if (action === "ban") {
       const uid = type === "user" ? id : type === "listing" ? (await one(db, "SELECT user_id FROM listings WHERE id = ?", id))?.user_id
-        : (await one(db, "SELECT sender_id FROM messages WHERE id = ?", id))?.sender_id;
+        : type === "rental" ? await stepAuthor(rentalKit(db, now), id) : (await one(db, "SELECT sender_id FROM messages WHERE id = ?", id))?.sender_id;
       if (!uid) fail(404, "Account not found.");
       await run(db, "UPDATE users SET banned = 1 WHERE id = ?", uid);
       await run(db, "INSERT OR IGNORE INTO bans (user_id, at) VALUES (?,?)", uid, now);   // stays if they delete the account, so they can't just come back
@@ -707,6 +729,7 @@ async function route(req, env, ctx, deps) {
       await run(db, "UPDATE listings SET status = 'removed', updated = ? WHERE user_id = ? AND status IN ('active','sold','hidden')", now, uid);
       if (type === "listing") await run(db, "UPDATE listings SET status = 'removed' WHERE id = ?", id);
       if (type === "message") await run(db, "UPDATE messages SET hidden = 1 WHERE id = ?", id);
+      if (type === "rental") await run(db, "UPDATE rental_steps SET hidden = 1 WHERE id = ?", id);
     }
     await run(db, "UPDATE reports SET status = ?, resolved = ? WHERE target_type = ? AND target_id = ? AND status = 'open'",
       action === "dismiss" || action === "restore" ? "dismissed" : "actioned", now, type, id);
@@ -717,7 +740,7 @@ async function route(req, env, ctx, deps) {
   fail(404, "Not found.");
 }
 
-const mediaSize = async db => (await one(db, "SELECT (SELECT COALESCE(SUM(size), 0) FROM photos) + (SELECT COALESCE(SUM(size), 0) FROM videos) AS n")).n;
+const mediaSize = async db => (await one(db, "SELECT (SELECT COALESCE(SUM(size), 0) FROM photos) + (SELECT COALESCE(SUM(size), 0) FROM videos) + (SELECT COALESCE(SUM(size), 0) FROM rental_photos) AS n")).n;
 
 // ListHawk connects people and they settle the rest themselves, so a person can choose to give their own number to one other person.
 // Only after both have written, so nobody can hand out or collect numbers by messaging everybody.
@@ -898,7 +921,10 @@ export async function deleteAccount(db, u, now) {
   await run(db, "DELETE FROM videos WHERE user_id = ? AND listing_id NOT IN (SELECT id FROM listings)", u.id);
   await run(db, "DELETE FROM photos WHERE user_id = ? AND listing_id NOT IN (SELECT id FROM listings)", u.id);
   await run(db, "DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE buyer_id = ? OR seller_id = ?)", u.id, u.id);
-  await run(db, "DELETE FROM threads WHERE buyer_id = ? OR seller_id = ?", u.id, u.id);
+  await forgetUser(rentalKit(db, now), u.id);
+  await run(db, "DELETE FROM threads WHERE (buyer_id = ? OR seller_id = ?) AND id NOT IN (SELECT thread_id FROM rentals)", u.id, u.id);
+  await run(db, "UPDATE threads SET buyer_id = 'deleted:' || id WHERE buyer_id = ?", u.id);     // only where the other person keeps a rental record
+  await run(db, "UPDATE threads SET seller_id = 'deleted:' || id WHERE seller_id = ?", u.id);
   await run(db, "DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?", u.id, u.id);
   await run(db, "UPDATE reports SET reporter_id = 'deleted:' || id WHERE reporter_id = ?", u.id);
   await run(db, "UPDATE purchases SET user_id = 'deleted' WHERE user_id = ?", u.id);
@@ -915,13 +941,15 @@ export async function purge(db, now = Date.now(), env = {}, deps = {}) {
   await run(db, "DELETE FROM photos WHERE listing_id NOT IN (SELECT id FROM listings)");
   await run(db, "DELETE FROM videos WHERE listing_id NOT IN (SELECT id FROM listings)");
   await run(db, "DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE updated < ?)", now - THREAD_DAYS * DAY);
-  await run(db, "DELETE FROM threads WHERE updated < ?", now - THREAD_DAYS * DAY);
+  await purgeRentals(rentalKit(db, now), now);
+  await run(db, "DELETE FROM threads WHERE updated < ? AND id NOT IN (SELECT thread_id FROM rentals)", now - THREAD_DAYS * DAY);
   await run(db, "DELETE FROM reports WHERE status != 'open' AND resolved < ?", now - TOMBSTONE_DAYS * DAY);
   await run(db, "DELETE FROM modlog WHERE at < ?", now - LOG_DAYS * DAY);
   await run(db, "DELETE FROM tombstones WHERE deleted < ?", now - TOMBSTONE_DAYS * DAY);
   await run(db, "DELETE FROM purchases WHERE created < ?", now - PURCHASE_DAYS * DAY);
   const idle = await all(db, `SELECT * FROM users WHERE last_seen < ? AND banned = 0
-    AND NOT EXISTS (SELECT 1 FROM listings WHERE user_id = users.id AND status IN ('active','sold','hidden'))`, now - INACTIVE_DAYS * DAY);
+    AND NOT EXISTS (SELECT 1 FROM listings WHERE user_id = users.id AND status IN ('active','sold','hidden'))
+    AND NOT EXISTS (SELECT 1 FROM rentals WHERE (owner_id = users.id OR renter_id = users.id) AND status IN ('out','return','problem'))`, now - INACTIVE_DAYS * DAY);
   for (const a of await all(db, "SELECT id, detail FROM alerts WHERE kind = 'cancel_pro' AND done = 0")) {
     try { await paddleApi(env, deps, "POST", `/subscriptions/${encodeURIComponent(a.detail)}/cancel`, {effective_from: "immediately"}); }
     catch { continue; }
@@ -977,7 +1005,7 @@ export default {
     if (ph) return photo(ph[1], env);
     if (!cors && origin) return respond({error: "ListHawk only."}, 403, "");
     if (!env.GOOGLE_CLIENT_ID || !env.DB) return respond({error: "The server isn't set up yet."}, 503, cors);
-    const most = req.method === "POST" && /\/video$/.test(new URL(req.url).pathname) ? VIDEO_CHARS + 1000 : req.method === "POST" && /\/photos$/.test(new URL(req.url).pathname) ? PHOTO_BYTES * 4 / 3 + 1000 : 16384;
+    const most = req.method === "POST" && /\/video$/.test(new URL(req.url).pathname) ? VIDEO_CHARS + 1000 : req.method === "POST" && /\/photos$/.test(new URL(req.url).pathname) ? PHOTO_BYTES * 4 / 3 + 1000 : req.method === "POST" && /\/rental$/.test(new URL(req.url).pathname) ? STEP_PHOTOS * (PHOTO_BYTES * 4 / 3 + 100) + 8000 : 16384;
     if (Number(req.headers.get("Content-Length") || 0) > most) return respond({error: "Too big."}, 413, cors);
     try {
       return respond(await route(req, env, ctx, deps), 200, cors);

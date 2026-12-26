@@ -6,7 +6,8 @@ import server, {purge, DAY} from "../worker.js";
 export function world(extra = {}) {
   const raw = new DatabaseSync(":memory:"); raw.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
   const DB = {prepare: sql => { const mk = args => ({bind: (...a) => mk(a), first: async () => raw.prepare(sql).get(...args) ?? null,
-    all: async () => ({results: raw.prepare(sql).all(...args)}), run: async () => ({meta: {changes: Number(raw.prepare(sql).run(...args).changes)}})}); return mk([]); }};
+    all: async () => ({results: raw.prepare(sql).all(...args)}), run: async () => ({meta: {changes: Number(raw.prepare(sql).run(...args).changes)}})}); return mk([]); },
+    batch: async list => { raw.exec("BEGIN"); try { const out = []; for (const x of list) out.push(await x.run()); raw.exec("COMMIT"); return out; } catch (e) { raw.exec("ROLLBACK"); throw e; } }};
   const env = {DB, GOOGLE_CLIENT_ID: "x", SESSION_SECRET: "s", ID_SALT: "t", ADMIN_EMAILS: "boss@example.com", ...extra}, O = "https://chetan864.github.io";
   const w = {raw, env, cancelled: [], paddleDown: false, now: Date.UTC(2026, 11, 25)};
   w.paddle = async url => { if (w.paddleDown) throw new Error("down"); w.cancelled.push(url.split("/subscriptions/")[1]?.split("/")[0]); return new Response("{}"); };

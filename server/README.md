@@ -10,8 +10,10 @@ Try the marketplace without any setup: https://chetan864.github.io/listhawk/?dem
 
 - **Google sign-in** checks who someone is. ListHawk keeps only a scrambled id, never the email, name or photo.
 - **Cloudflare Worker** (`worker.js`, or the one-file copy `dist/listhawk-worker.js`) answers the app.
-- **Cloudflare D1** (`schema.sql`) stores listings, messages, reports and blocks. A daily job deletes what has run out.
+- **Cloudflare D1** (`schema.sql`) stores listings, messages, reports, blocks and rental records (`rental.js`). A daily job deletes what has run out.
 - Free plans of both are enough to start.
+
+Already running a version from before 26 December 2026? Run `upgrade-fair-return.sql` in the D1 console first, then deploy the new server.
 
 ## Setup, step by step
 
