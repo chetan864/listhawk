@@ -16,7 +16,10 @@ I NEED SOMETHING
 Search what people near you rent out or sell. Can't find it? Ask for it, and people who have one can message you.
 
 I HAVE SOMETHING
-Add a photo, a name, a price and your city, then post. It's free.
+Add a photo, a name, a price and your city, then post. Selling and asking are free, and renting something out is free for the first 30 days.
+
+IF SOMETHING COMES BACK DAMAGED
+Both of you agree on photos, condition and deposit at handover. If there's a problem, see before and after side by side, make offers and meet halfway. ListHawk doesn't decide or hold the money.
 
 YOUR NUMBER STAYS HIDDEN
 Messages go through ListHawk. Phone numbers and emails are hidden until you choose to share yours.
@@ -31,7 +34,8 @@ Report or block anyone in two taps. You can delete your account from the app at 
 
 For people aged 18 and over. You need a Google account to post or send messages. Looking around needs no account.
 
-## Data safety answers
-- Collected: name (the nickname you choose), user ids (scrambled Google id), approximate location typed by the person (city, area), messages in the app, photos, videos, other content they write, actions in the app (reports, blocks, view counts for Pro sellers).
+## Data safety answers (as entered in Play Console, 26 December 2026)
+- Collected: name (the nickname you choose), user ids (scrambled Google id), phone number (only if the person taps Share my phone number), approximate location (the city or area they type), messages in the app, photos, videos, app interactions (listing views), in-app searches (answered, not stored), other content they write (listings, rental records), other actions (reports, blocks).
 - Purpose: making the app work, safety, account management. No ads, no analytics.
-- Shared with other companies: no. Encrypted while sent: yes. People can ask for deletion: yes.
+- Shared with other companies: no. Encrypted while sent: yes. People can ask for deletion: yes, through the account deletion page.
+- Everything is optional except listing views.
